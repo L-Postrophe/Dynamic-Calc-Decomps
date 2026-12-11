@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Platinum Kaizo AI Odds — verified damage and flag scoring
 // @namespace    https://github.com/hzla/Dynamic-Calc-Decomps
-// @version      1.22.0
+// @version      1.24.0
 // @description  Inline AI odds; Doubles board, partner targeting, AI damage approximation and all eleven flags.
 // @match        https://hzla.github.io/Dynamic-Calc-Decomps/*
 // @match        https://l-postrophe.github.io/Dynamic-Calc-Decomps/*
@@ -885,36 +885,7 @@
       if(foe.confused===true||foe.infatuated===true)prob(1,P(156),'Focus Punch versus disruption');
       if(first===false)prob(1,P(56),'Focus Punch after entry turn');
     }else if(k==='uturn'){
-      if(resisted())add(-1,'U-turn resisted');
-      else if((RULES[k]?.baton??(isStatusMove(move)||explosion?1:0))===0){/* no routine for this move */}
-      else if(state.partyHasReserve===false)add(2,'U-turn last living Pokémon');
-      else {
-        if(state.partyHasReserve==null)missing('AI reserve Pokémon');
-        const knownEff=(state.moves||[]).filter(m=>m.effectiveness?.[targetIndex]!=null);
-        const hasSE=knownEff.some(m=>m.category!=='Status'&&Number(m.effectiveness[targetIndex])>=2);
-        if(hasSE||state.hasSuperEffectiveMove===true)prob(-2,.75,'U-turn user has super-effective move');
-        else if(state.hasSuperEffectiveMove==null && knownEff.length<(state.moves||[]).length)missing('whether user has super-effective move');
-        if(state.benchOutdamagesUser===false){
-          // 75% terminates with -2; only the other 25% proceeds.
-          const continued=new Map([[0,1]]);
-          let d=delta(0);
-          const adjust=(n,p)=>{d=convolve(d,chance(n,p));};
-          if(fp>70)adjust(1,.75);
-          if(fp>30)adjust(1,.5);else adjust(1,.25);
-          if(slow===false)d=convolve(d,delta(1));
-          else if(slow===true)d=convolve(d,chance(1,.5));
-          else missing('relative Speed');
-          const mixed=new Map([[-2,.75]]);
-          for(const [n,p] of d)mixed.set(n,(mixed.get(n)||0)+.25*p);
-          pmf=convolve(pmf,mixed);
-          log.push('U-turn bench damage check: -2 and terminate (75%), else continue');
-        }else if(state.benchOutdamagesUser===true){
-          if(fp>70)prob(1,.75,'U-turn target high HP');
-          if(fp>30)prob(1,.5,'U-turn target mid HP');else prob(1,.25,'U-turn low foe HP');
-          if(slow===false)add(1,'U-turn moves first');else if(slow===true)prob(1,.5,'U-turn moves second');
-          else missing('relative Speed');
-        }else missing('whether a reserve Pokémon deals more damage');
-      }
+      return expertScore(state,move,foe,eff,targetIndex);
     }else if(k==='futuresight'||k==='doomdesire'||k==='naturalgift'||k==='judgment'){
       // No Expert-specific routine in the Gen 4 source. Other flags still apply.
     }else if(k==='feint'){
@@ -1390,11 +1361,29 @@
       case 33:recovery(false);break;
       case 34:case 78:if(u<50)add(-2);else{if(u>89)prob(1,.5);if(last===(family===34?'Physical':'Special'))prob(1,.75);else known(last,'last move category');}break;
       case 35:confusion(true);break;
-      case 36:
-        if(restricted){add(-1);break;}if(known(state.partyHasReserve,'AI reserves')!==true)break;
-        if(known(state.hasSuperEffectiveMove,'super-effective move knowledge')===true)prob(-2,.75);
-        if(known(state.benchOutdamagesUser,'reserve move damage comparison')===false){prob(-2,.75);break;}
-        if(state.benchOutdamagesUser===true){if(u>70)prob(1,.75);prob(1,u>30?.5:.25);if(slow===false)add(1);else if(slow===true)prob(1,.5);}break;
+      case 36:{
+        if(restricted){add(-1);break;}
+        if(known(state.partyHasReserve,'AI reserves')!==true){if(state.partyHasReserve===false)log.push('U-turn: no living reserves; Expert ends at +0');break;}
+        // The current move counts too; PP/selection locks do not remove moves
+        // from AI comparisons. Keep this check scoped to the scored target.
+        const attacks=(state.moves||[]).filter(m=>m.category!=='Status'&&!['nomove','none','loading'].includes(nameKey(m.name)));
+        const effects=attacks.map(m=>m.effectiveness?.[targetIndex]);
+        const se=eff>1||effects.some(e=>e!=null&&e>1)?true:
+          foe.hasSuperEffectiveMove??state.hasSuperEffectiveMove??(effects.length&&effects.every(e=>e!=null&&Number.isFinite(e))?false:null);
+        if(known(se,'super-effective move knowledge')===true)prob(-2,.75);
+        const better=known(foe.benchOutdamagesUser??state.benchOutdamagesUser,'reserve move damage comparison');
+        const continuation=()=>{
+          // The Kaizo reference checks USER HP; the >70 and >30 bonuses stack.
+          if(u>70)prob(1,.75);prob(1,u>30?.5:.25);
+          if(slow===false)add(1);else if(slow===true)prob(1,.5);
+        };
+        if(better===false){
+          const before=pmf;pmf=delta(0);continuation();const follow=pmf;pmf=before;
+          dist([[-2,.75],...[...follow].map(([n,p])=>[n,p*.25])]);
+          log.push('U-turn reserve comparison: 75% score -2 and terminate; 25% continue to HP and Speed bonuses');
+        }else if(better===true)continuation();
+        break;
+      }
       case 37:if(restricted)add(-1);else if(h<51){add(1);prob(1,.5);}break;
       case 38:if(restricted)add(-1);else if(a==='truant')prob(1,P(176));else if(slow===true&&u>59||slow===false&&u>40)add(-1);break;
       case 39:recovery(true);break;
@@ -1681,7 +1670,7 @@
     if(foe.speedTie&&foe.userSlower==null){
       const outcomes=[true,false].map(userSlower=>runScore({...state,targets:targets.map((t,i)=>i===targetIndex?{...t,userSlower,speedTie:false}:t)},move,targetIndex));
       const pmf=new Map();for(const out of outcomes)for(const [n,p]of out.pmf)pmf.set(n,(pmf.get(n)||0)+p/2);
-      return {pmf,log:['Speed tie: 50/50 AI order estimate',...new Set(outcomes.flatMap(x=>x.log))],omissions:[...new Set(outcomes.flatMap(x=>x.omissions))]};
+      return {pmf,orders:outcomes,log:['Speed tie: 50/50 AI order estimate',...new Set(outcomes.flatMap(x=>x.log))],omissions:[...new Set(outcomes.flatMap(x=>x.omissions))]};
     }
     const k = nameKey(move.name);
     const atk = move.category !== 'Status' && !statusMoves.has(k);
@@ -1694,12 +1683,17 @@
     const log = [];
     const omissions = [];
     let pmf = delta(100);
-    function add(n, why) { pmf = convolve(pmf,delta(n)); if(n)log.push(why+': '+(n>0?'+':'')+n); }
-    function prob(n,p,why) { pmf=convolve(pmf,chance(n,p));log.push(why+': '+(n>0?'+':'')+n+' at '+(p*100).toFixed(2)+'%'); }
+    const steps = [];
+    function applyPoints(rule, points) {
+      pmf = convolve(pmf,points);
+      if(points.size!==1 || !points.has(0)) steps.push({rule,points});
+    }
+    function add(n, why) { applyPoints(why,delta(n)); if(n)log.push(why+': '+(n>0?'+':'')+n); }
+    function prob(n,p,why) { applyPoints(why,chance(n,p));log.push(why+': '+(n>0?'+':'')+n+' at '+(p*100).toFixed(2)+'%'); }
     function branch(options, why) {
       const dist = new Map();
       for(const [points,p] of options) dist.set(points,(dist.get(points)||0)+p);
-      pmf=convolve(pmf,dist);log.push(why);
+      applyPoints(why,dist);log.push(why);
     }
     const isGhost = (state.types||[]).some(t=>String(t).toLowerCase()==='ghost');
     const simple = state.ability==='Simple';
@@ -1707,7 +1701,7 @@
     // within the same flag (except explicit multi-step routines).
     if (flags.basic) {
       const base=basicScore(state,move,foe,eff,targetIndex);
-      if(base.pmf){pmf=convolve(pmf,base.pmf);log.push('Basic: '+base.reason);}else if(base.score)add(base.score,'Basic: '+base.reason);
+      if(base.pmf){applyPoints('Basic · '+base.reason,base.pmf);log.push('Basic: '+base.reason);}else if(base.score)add(base.score,'Basic: '+base.reason);
       omissions.push(...base.notes);
     }
     // EVALUATE ATTACK: Non-standard damage moves require dedicated routines.
@@ -1725,12 +1719,12 @@
     // EXPERT: Effect-specific scoring distributions, independent of Basic.
     if(flags.expert){
       const ex=expertScore(state,move,foe,eff,targetIndex);
-      pmf=convolve(pmf,ex.pmf);
+      applyPoints('Expert',ex.pmf);
       log.push(...ex.log.map(x=>'Expert: '+x));
       omissions.push(...ex.notes);
     }
     if(flags.doubles && (state.format==='Doubles'||targets.length>1)){
-      const ds=doublesScore(state,move,foe,eff,targetIndex);pmf=convolve(pmf,ds.pmf);
+      const ds=doublesScore(state,move,foe,eff,targetIndex);applyPoints('Doubles',ds.pmf);
       log.push(...ds.log);omissions.push(...ds.omissions);
     }
     // Setup First Turn: only the *first turn of the whole battle*, not each switch-in.
@@ -1774,7 +1768,7 @@
         const adjusted=new Map([[0,1-pReach]]);
         for(const [score,probability] of inner)
           adjusted.set(score,(adjusted.get(score)||0)+pReach*probability);
-        pmf=convolve(pmf,adjusted);
+        applyPoints('Baton Pass',adjusted);
         log.push('Baton Pass: setup or pass-specific branch');
       }
     }
@@ -1791,25 +1785,40 @@
         add(1,'Weather: first-turn weather setup (PK)');
       }else if(state.firstTurn==null)omissions.push('Weather flag needs the first battle turn');
     }
-    return {pmf,log,omissions};
+    return {pmf,log,omissions,steps};
   }
-  function targetOutcomes(pmfs) {
-    // Joint distribution of winning move i and maximum score s for a single target.
-    const outcomes = [];
-    for(let i=0;i<pmfs.length;i++) {
-      for(const [s, p] of pmfs[i]) {
-        let coefficients=[1]; // polynomial in x; same-score move adds factor x
-        for(let j=0;j<pmfs.length;j++)if(i!==j) {
-          const less=[...pmfs[j]].filter(([n])=>n<s).reduce((a,[,v])=>a+v,0);
-          const equal=pmfs[j].get(s)||0;
-          const next=Array(coefficients.length+1).fill(0);
-          coefficients.forEach((c,k)=>{next[k]+=c*less;next[k+1]+=c*equal;});
-          coefficients=next;
-        }
-        const probability=p*coefficients.reduce((sum,c,k)=>sum+c/(k+1),0);
-        if(probability>1e-14)outcomes.push({move:i,score:s,probability});
+
+  // Entry k is the probability that exactly k rivals tie and all others lose.
+  // Both selection stages use the same split, including a full share for a solo win.
+  function tieShares(scores, index, score) {
+    let ties=[1];
+    const comparisons=[];
+    scores.forEach((others,j)=>{
+      if(j===index || !others.length)return;
+      let lower=0, equal=0;
+      for(const [value,p] of others){
+        if(value<score)lower+=p;
+        if(value===score)equal+=p;
       }
-    }
+      comparisons.push({index:j,lower,equal});
+      const next=Array(ties.length+1).fill(0);
+      ties.forEach((p,k)=>{next[k]+=p*lower;next[k+1]+=p*equal;});
+      ties=next;
+    });
+    return {comparisons,ties,share:ties.reduce((sum,p,k)=>sum+p/(k+1),0)};
+  }
+
+  function targetOutcomes(pmfs, rows) {
+    const scores=pmfs.map(pmf=>[...pmf]);
+    const outcomes=[];
+    scores.forEach((values,move)=>{
+      for(const [score,roll] of values){
+        const {comparisons,ties,share}=tieShares(scores,move,score);
+        const probability=roll*share;
+        if(rows)rows.push({move,score,roll,ties,share,comparisons,probability:probability>1e-14?probability:0});
+        if(probability>1e-14)outcomes.push({move,score,probability});
+      }
+    });
     return outcomes;
   }
   function calculate(state) {
@@ -1825,7 +1834,7 @@
       const result=calculate({...state,moves:playable.map(({m})=>m)});
       const pos=new Map(playable.map(({i},j)=>[i,j]));
       const targetCount=result.choice[0].targets.length;
-      return {...result,
+      return {...result,slots:playable.map(({i})=>i),
         choice:state.moves.map((_,i)=>pos.has(i)?result.choice[pos.get(i)]:{total:0,targets:Array(targetCount).fill(0)}),
         explanations:result.explanations.map(ex=>state.moves.map((_,i)=>pos.has(i)?ex[pos.get(i)]:['Empty move slot'])),
       };
@@ -1847,44 +1856,43 @@
       if(attacking&&!noDamageCompare.has(k)&&(m.damage?.[t]==null||!Number.isFinite(Number(m.damage[t]))))throw new Error('AI damage unavailable for '+m.name+' vs target '+(t+1));
       if(k==='curse'&&(!Array.isArray(state.types)||!state.types.length))throw new Error('AI typing unavailable for Curse');
     }
-    const perTarget=[];const explanations=[];const omissions=new Set();
+    const perTarget=[], calculations=state.targets.map(()=>[]);const explanations=[];const omissions=new Set();
     for(let t=0;t<targetCount;t++) {
       if(state.targets[t].hp<=0){perTarget[t]=[];explanations[t]=state.moves.map(()=>['Fainted target']);continue;}
-      const target=state.targets[t];let scenarios=[{state,probability:1}];
+      const target=state.targets[t];let scenarios=[{state,probability:1,factors:[]}];
       if(!target.isAlly&&target.abilityKnown!==true&&target.possibleAbilities?.length>1){
-        scenarios=target.possibleAbilities.map(ability=>({state:{...state,targets:state.targets.map((x,i)=>i===t?{...x,ability}:x)},probability:1/target.possibleAbilities.length}));
+        scenarios=target.possibleAbilities.map(ability=>({state:{...state,targets:state.targets.map((x,i)=>i===t?{...x,ability}:x)},probability:1/target.possibleAbilities.length,factors:[["Ability",1/target.possibleAbilities.length]]}));
       }
       for(let i=0;i<state.moves.length;i++){
         const options=state.moves[i].damageDistributions?.[t];if(!options?.length||target.isAlly)continue;
         if(scenarios.length*options.length>1024){omissions.add('AI damage mixture too large; later random damage uses its mean');continue;}
-        scenarios=scenarios.flatMap(sc=>options.map(([damage,p])=>({probability:sc.probability*p,state:{...sc.state,moves:sc.state.moves.map((m,j)=>j===i?{...m,damage:m.damage.map((d,k)=>k===t?damage:d)}:m)}})));
+        scenarios=scenarios.flatMap(sc=>options.map(([damage,p])=>({probability:sc.probability*p,factors:[...sc.factors,[state.moves[i].name+" damage",p]],state:{...sc.state,moves:sc.state.moves.map((m,j)=>j===i?{...m,damage:m.damage.map((d,k)=>k===t?damage:d)}:m)}})));
         omissions.add('Random AI damage: one draw is reused across comparisons within each scenario (approximation)');
       }
       const combined=new Map();explanations[t]=state.moves.map(()=>[]);
       for(const scenario of scenarios){
         const computed=scenario.state.moves.map(move=>move.usable===false||move.currentPP===0?{pmf:delta(-10000),log:['Move cannot be selected'],omissions:[]}:runScore(scenario.state,move,t));
         computed.forEach((c,i)=>{c.omissions.forEach(x=>omissions.add(x));explanations[t][i].push(...c.log);});
-        for(const o of targetOutcomes(computed.map(x=>x.pmf))){const score=target.isAlly&&o.score<100?-1:o.score,key=o.move+','+score;
+        const rows=[];
+        const winners=targetOutcomes(computed.map(x=>x.pmf),rows);
+        calculations[t].push({weight:scenario.probability,factors:scenario.factors,ability:scenario.state.targets[t].ability,
+          damage:scenario.state.moves.map(m=>m.damage?.[t]),computed,rows});
+        for(const o of winners){const score=target.isAlly&&o.score<100?-1:o.score,key=o.move+','+score;
           const entry=combined.get(key)||{move:o.move,score,probability:0};entry.probability+=o.probability*scenario.probability;combined.set(key,entry);}
       }
       explanations[t]=explanations[t].map(xs=>[...new Set(xs)]);perTarget[t]=[...combined.values()];
     }
     const choice=state.moves.map(()=>({total:0,targets:Array(targetCount).fill(0)}));
+    const targetScores=perTarget.map(list=>list.map(o=>[o.score,o.probability]));
+    const targetTies=perTarget.map(()=>new Map());
     for(let t=0;t<targetCount;t++)for(const outcome of perTarget[t]) {
-      // First choose uniformly among moves tied on each target, then among tied targets.
-      let coefficients=[1];
-      for(let j=0;j<targetCount;j++)if(j!==t){
-        const outcomes=perTarget[j];
-        const less=outcomes.length?outcomes.filter(o=>o.score<outcome.score).reduce((a,b)=>a+b.probability,0):1;
-        const equal=outcomes.filter(o=>o.score===outcome.score).reduce((a,b)=>a+b.probability,0);
-        const next=Array(coefficients.length+1).fill(0);
-        coefficients.forEach((v,k)=>{next[k]+=v*less;next[k+1]+=v*equal;});coefficients=next;
-      }
-      const p=outcome.probability*coefficients.reduce((a,v,k)=>a+v/(k+1),0);
+      const split=tieShares(targetScores,t,outcome.score);
+      targetTies[t].set(outcome.score,split);
+      const p=outcome.probability*split.share;
       choice[outcome.move].total+=p;
       choice[outcome.move].targets[t]+=p;
     }
-    return {choice,explanations,omissions:[...omissions],perTarget,targetNames:state.targets.map(t=>t.name||(t.isAlly?'AI partner':'Opponent')),targetIsAlly:state.targets.map(t=>!!t.isAlly),mode:state.format==='Doubles'||targetCount>1?'Doubles':'Singles'};
+    return {choice,calculations,targetTies,slots:state.moves.map((_,i)=>i),explanations,omissions:[...omissions],perTarget,targetNames:state.targets.map(t=>t.name||(t.isAlly?'AI partner':'Opponent')),targetIsAlly:state.targets.map(t=>!!t.isAlly),mode:state.format==='Doubles'||targetCount>1?'Doubles':'Singles'};
   }
   return {calculate, runScore, basicScore, expertScore, doublesScore, allyScore, checkHpDistribution, targetOutcomes, chance, convolve, pct, nameKey, rules:RULES};
 });
@@ -1970,9 +1978,9 @@
   }
   function predict(c){
     const actor=c.actor,party=(c.party||[]).filter(p=>p.hp>0&&!p.excluded),history=c.history||{},missing=[],notes=[];
-    const out=new Map();let remaining=1,stay=0;
+    const out=new Map(),checks=[];let remaining=1,stay=0;
     const add=(p,q,reason)=>{if(q<=1e-15)return;const id=p.id||p.name,old=out.get(id)||{id,name:p.name,probability:0,reasons:[]};old.probability+=q;old.reasons.push(reason);out.set(id,old);};
-    const finish=(reason)=>({known:!missing.length,switchProbability:missing.length?null:[...out.values()].reduce((n,x)=>n+x.probability,0),stayProbability:missing.length?null:stay+remaining,choices:[...out.values()],reason,missing,notes});
+    const finish=(reason)=>({checks,known:!missing.length,switchProbability:missing.length?null:[...out.values()].reduce((n,x)=>n+x.probability,0),stayProbability:missing.length?null:stay+remaining,choices:[...out.values()],reason,missing,notes});
     if(c.partyKnown!==true){missing.push('Choose or confirm this trainer’s remaining party.');return finish('Party unknown');}
     if(!party.length)return finish('No eligible living reserves');
     const targets=c.targets||[],all=[...targets,c.ally].filter(p=>p&&p.hp>0);
@@ -1983,11 +1991,21 @@
     if(missing.length)return finish('Switch history incomplete');
     const stage=(attempts,reason,gate=1)=>{
       let mass=remaining*gate;const bypass=remaining*(1-gate);
-      for(const [p,chance]of attempts){const q=mass*chance;add(p,q,reason);mass-=q;}
+      if(attempts.length && gate<1)checks.push({reason:'Check '+reason.toLowerCase(),mass:remaining,chance:gate});
+      for(const [p,chance]of attempts){
+        const q=mass*chance;
+        if(mass>0)checks.push({reason,mass,chance,destination:p.name});
+        add(p,q,reason);mass-=q;
+      }
       remaining=bypass+mass;
     };
     const post=(prob,reason)=>{const mass=remaining*prob;const choices=replacement({...c,party});if(!choices.length){missing.push('No living opposing Pokémon for replacement ranking.');return;}
-      for(const r of choices)add(r,mass*r.probability,reason+'; '+r.reasons.join(' / '));remaining-=mass;};
+      if(mass>0)checks.push({reason,mass:remaining,chance:prob});
+      for(const r of choices){
+        if(mass>0)checks.push({reason:r.reasons.join(' / '),mass,chance:r.probability,destination:r.name});
+        add(r,mass*r.probability,reason+'; '+r.reasons.join(' / '));
+      }
+      remaining-=mass;};
     if(actor.hp<=0){post(1,'Fainted: replacement required');return finish('Forced replacement');}
     if(history.perishTurns===0){post(1,'Perish Song counter is already zero');return finish('Perish Song');}
     // The game decrements Perish Song after this check; counter 1 does NOT
@@ -2023,7 +2041,9 @@
       post(.5,'Natural Cure: final coin flip');
     }
     const seCount=moves(actor).reduce((n,m)=>n+targets.filter(t=>t.hp>0&&!t.switching&&effectiveness(actor,m,t,c)>1).length,0);
-    const proceed=Math.pow(.1,seCount);stay+=remaining*(1-proceed);remaining*=proceed;
+    const proceed=Math.pow(.1,seCount);
+    if(seCount && remaining>0)checks.push({reason:'Continue after '+seCount+' super-effective checks (0.1^'+seCount+')',mass:remaining,chance:proceed});
+    stay+=remaining*(1-proceed);remaining*=proceed;
     if(Object.values(actor.stages||{}).reduce((n,v)=>n+Math.max(0,Number(v)||0),0)>=4){stay+=remaining;remaining=0;return finish('Four or more positive stat stages');}
     if(last&&Number(last.basePower)>0&&!source&&remaining>1e-14){missing.push('Identify the battler whose move last hit this Pokémon.');return finish('Last attacker unknown');}
     stage(resistAttempts('immune',.5),'Immune reserve with a super-effective move (source % 2 test)');
@@ -2850,7 +2870,7 @@
     benchNeedsPP:{label:'AI reserves need PP restored'},
     gender:{label:'AI gender',options:['Male','Female','Genderless']},
     foeGender:{label:'Target gender',options:['Male','Female','Genderless']},
-    benchOutdamagesUser:{label:'Reserve can deal more damage than current AI Pokémon'},
+    benchOutdamagesUser:{label:'A living reserve knows a move that would hit harder if used by the active AI Pokémon'},
     outdamagesOpponent:{label:'AI Pokémon would outdamage target’s last move'},
     hasSuperEffectiveMove:{label:'AI knows another super-effective move'},
     recyclableItem:{label:'Item recoverable with Recycle',text:true},
@@ -2918,7 +2938,8 @@
     if(enabled('expert')&&has(['healbell','aromatherapy']))push('partyStatused','Party information');
 
     if(has(['stockpile','swallow','spitup']))push('stockpileCount','Battle history');
-    if(enabled('expert')&&has(['uturn','healingwish','lunardance'])){push('benchOutdamagesUser','Party information');push('hasSuperEffectiveMove','Party information');}
+    if(enabled('expert')&&has(['uturn'])){push('partyHasReserve','Party information');for(let t=0;t<state.targets.length;t++)push('benchOutdamagesUser','Opponent '+(t+1),t);}
+    if(enabled('expert')&&has(['healingwish','lunardance'])){push('benchOutdamagesUser','Party information');push('hasSuperEffectiveMove','Party information');}
     if(enabled('expert')&&has(['mefirst','copycat']))push('outdamagesOpponent','Battle history');
     if(enabled('expert')&&has(['recycle']))push('recyclableItem','Items');
     if(enabled('expert')&&has(['fling']))push('flingPower','Items');
@@ -3011,7 +3032,7 @@
   if(typeof document==='undefined')return;
   const doc=document;
   if(!doc.body||!globalThis.PKAI||!globalThis.PKAICalcAdapter||!globalThis.PKAIContext)return;
-  if(doc.getElementById('pkai-context')?.dataset?.pkaiVersion==='1.22.0')return;
+  if(doc.getElementById('pkai-context')?.dataset?.pkaiVersion==='1.24.0')return;
   // Replace a stale panel from the previous release, if both scripts were loaded.
   globalThis.PKAIInline?.dispose?.();
   doc.getElementById('pkai-context')?.remove();
@@ -3024,6 +3045,14 @@
     /* Older v0.6/v0.7 scripts injected legacy HP independently.
        Make sure it stays invisible even if another cached script recreates it. */
     .pkai-hp-tools,[data-pkai-hp-tools],.pkai-hp-range,#pkai-launcher,#pkai-dialog{display:none!important}
+    #pkai-context .pkai-math{border:1px solid #8897aa;border-radius:8px;padding:10px 12px;margin-top:14px;
+      font-variant-numeric:tabular-nums;overflow-wrap:anywhere;line-height:1.55}
+    #pkai-context .pkai-math summary{font-weight:650;padding:4px 0}
+    #pkai-context .pkai-math>summary{font-size:14px}
+    #pkai-context .pkai-math details details{border-inline-start:2px solid #8196a9;padding-inline-start:10px;margin:7px 0}
+    #pkai-context .pkai-math table{width:100%;border-collapse:collapse;text-align:left;margin:6px 0}
+    #pkai-context .pkai-math :is(td,th){padding:5px 8px;border-bottom:1px solid #8494a547;text-align:left;vertical-align:top}
+    #pkai-context .pkai-math select{max-width:100%}
     .pkai-inline-odds{color:#087e90!important;font-weight:700!important;white-space:nowrap!important;
       font:inherit!important;margin:0 5px!important;display:inline-block!important;float:none!important;
       width:auto!important;max-width:none!important;overflow:visible!important;visibility:visible!important;opacity:1!important;vertical-align:baseline!important}
@@ -3138,7 +3167,7 @@
     return result?.parentElement||doc.querySelector('#p2')||doc.body;
   }
   const boardDock=create('section');boardDock.id='pkai-battlefield-dock';boardDock.hidden=true;
-  const panel=create('section',null);panel.id='pkai-context';panel.dataset.pkaiVersion='1.22.0';panel.setAttribute('aria-label','AI scoring context');
+  const panel=create('section',null);panel.id='pkai-context';panel.dataset.pkaiVersion='1.24.0';panel.setAttribute('aria-label','AI scoring context');
   contextHost().appendChild(panel);
   function attachPanel(){
     // Native move-result columns float. Mount the battlefield outside them.
@@ -3674,13 +3703,15 @@
     const l=predictions[1],r=predictions[2];
     if(left?.meta?.tr_id!=null&&left.meta.tr_id===right?.meta?.tr_id&&l.switching?.known&&r.switching?.known&&l.switching.choices.every(c=>c.id!=='unknown')){
       const outcomes=[{probability:l.switching.stayProbability,id:null},...l.switching.choices];
-      const mixed=new Map();let stay=0,known=true;
+      const mixed=new Map(),reservations=[];let stay=0,known=true;
       for(const outcome of outcomes){if(!outcome.probability)continue;
         const s=globalThis.PKAISwitch.predict({...r.switchContext,party:r.switchContext.party.filter(p=>p.id!==outcome.id)});
-        if(!s.known){known=false;break;}stay+=outcome.probability*s.stayProbability;
+        if(!s.known){known=false;break;}
+        reservations.push({weight:outcome.probability,reserved:outcome.name,switching:s});
+        stay+=outcome.probability*s.stayProbability;
         for(const x of s.choices){const old=mixed.get(x.id)||{...x,probability:0};old.probability+=outcome.probability*x.probability;mixed.set(x.id,old);}
       }
-      if(known){r.switching={...r.switching,choices:[...mixed.values()],stayProbability:stay,switchProbability:1-stay};r.notes.push('Switch destinations account for the left enemy reserving a shared-party slot first.');}
+      if(known){r.switching={...r.switching,reservations,choices:[...mixed.values()],stayProbability:stay,switchProbability:1-stay};r.notes.push('Switch destinations account for the left enemy reserving a shared-party slot first.');}
     }
     return predictions;
   }
@@ -3788,7 +3819,7 @@
     const row=create('label',null,'pkai-line'),toggle=create('input');toggle.type='checkbox';toggle.id='pkai-approximation';toggle.checked=approximationEnabled;
     toggle.addEventListener('change',()=>{approximationEnabled=toggle.checked;refreshView();});
     row.append(toggle,doc.createTextNode('Estimate missing history using neutral battle conditions'));fs.appendChild(row);
-    fs.appendChild(create('div','Missing yes/no conditions use No, missing stat stages use 0, and unknown turn history assumes a later turn. Your inputs replace these assumptions. Damage uses one strike without random variance; native calculations are preferred, otherwise displayed damage is corrected and rounding is approximate. Unconfirmed abilities use the available species abilities with equal weight. Bulldoze and Triple Axel include their AI damage-effect distributions when native damage is available.','pkai-help'));
+    fs.appendChild(create('div','Missing yes/no conditions use No, except U-turn reserves can be inferred from trainer presets, with unmarked reserves assumed alive. Missing stat stages use 0, and unknown turn history assumes a later turn. Your inputs replace these assumptions. Damage uses one strike without random variance; native calculations are preferred, otherwise displayed damage is corrected and rounding is approximate. Unconfirmed abilities use the available species abilities with equal weight. Bulldoze and Triple Axel include their AI damage-effect distributions when native damage is available.','pkai-help'));
     const details=create('details');details.appendChild(create('summary','AI damage used for scoring'));
     for(const m of state.moves||[])for(let t=0;t<(state.targets||[]).length;t++){
       if(m.category==='Status')continue;
@@ -3804,7 +3835,17 @@
       if(spec.field==='userSlower'&&state.targets?.[spec.targetIndex]?.speedTie)continue;
       let v=false;
       if(spec.options){v=spec.options.find(x=>['0','None','Healthy','No status'].includes(String(x)));if(v==null)continue;v=/^\d+$/.test(v)?Number(v):v;}
-      defaults[spec.id]=v;assumptions.push(spec.label+': '+String(v));
+      let source='';
+      if(spec.field==='partyHasReserve'&&state.format==='Singles'&&(state.moves||[]).some(m=>key(m.name)==='uturn')){
+        const active=selectedSet('#p2'),meta=setMetadata(active);
+        const party=meta?.tr_id==null?[]:presetCatalog().filter(o=>setMetadata(o.id)?.tr_id===meta.tr_id);
+        if(party.length){
+          const reserves=party.filter(o=>canonicalSet(o.id)!==canonicalSet(active)&&!(meta.sub_index!=null&&setMetadata(o.id)?.sub_index===meta.sub_index));
+          v=reserves.some(o=>reserveEdits.get(o.id)?.hp!==0);
+          source=' (trainer presets; unmarked reserves assumed alive)';
+        }
+      }
+      defaults[spec.id]=v;assumptions.push(spec.label+': '+String(v)+source);
     }
     const next=context.apply(state,defaults);
     for(const field of ['firstTurn','firstTurnOut'])if(next[field]==null){next[field]=false;assumptions.push(field+': later turn');}
@@ -3909,9 +3950,233 @@
     fs.appendChild(list);
     return fs;
   }
+  // Keep expanded sections open across HP, status and field edits. Build the
+  // detailed tables on demand, especially for large random-damage mixtures.
+  const mathOpen=new Map(), selectedScenario=new Map();
+  function mathSection(host,id,label,initial,fill){
+    const box=create('details');
+    box.open=mathOpen.get(id)??initial;
+    box.appendChild(create('summary',label));
+    host.appendChild(box);
+    let built=false;
+    function update(){
+      mathOpen.set(id,box.open);
+      if(box.open&&!built){built=true;fill(box);}
+    }
+    box.addEventListener('toggle',update);
+    update();
+    return box;
+  }
+  function percent(p){
+    const n=p*100;
+    if(n<=0)return '0%';
+    if(n>0&&n<0.0001)return n.toExponential(2)+'%';
+    return Number(n.toFixed(4))+'%';
+  }
+  const displayed=p=>(100*p).toFixed(1)+'%';
+  function mathTable(host,head,rows){
+    const scroll=create('div'),table=create('table');
+    scroll.style.overflowX='auto';
+    for(const [i,cells] of [head,...rows].entries()){
+      const row=create('tr');
+      for(const cell of cells)row.appendChild(create(i?'td':'th',cell));
+      table.appendChild(row);
+    }
+    scroll.appendChild(table);
+    host.appendChild(scroll);
+  }
+  function distribution(entries,signed=false){
+    return [...entries].filter(([,p])=>p>0).sort(([a],[b])=>a-b)
+      .map(([score,p])=>(signed&&score>0?'+':'')+score+' ('+percent(p)+')').join(', ');
+  }
+  function splitWork(host,split,label){
+    if(!split.comparisons.length){host.appendChild(create('div','No competing scores · 100%'));return;}
+    const rows=split.comparisons.map(c=>[label(c.index),percent(c.lower),percent(c.equal),percent(Math.max(0,1-c.lower-c.equal))]);
+    mathTable(host,['Rival','Lower','Equal','Higher'],rows);
+    // Expand the same lower/equal products into readable terms. Three other
+    // moves give at most eight terms, including the outright win.
+    let paths=[{factors:[],ties:0,weight:1}];
+    for(const c of split.comparisons){
+      paths=paths.flatMap(path=>[c.lower,c.equal].map((v,i)=>({
+        factors:[...path.factors,percent(v)],ties:path.ties+i,weight:path.weight*v
+      })).filter(path=>path.weight>0));
+    }
+    for(const path of paths){
+      const size=path.ties+1;
+      host.appendChild(create('div',(size===1?'Outright win':size+'-way tie')+' · '+path.factors.join(' × ')+
+        (size>1?' ÷ '+size:'')+' = '+percent(path.weight/size)));
+    }
+    host.appendChild(create('strong',splitText(split)));
+  }
+  function splitText(split){
+    const terms=split.ties.map((p,k)=>p?percent(p)+(k?' ÷ '+(k+1):' alone'):'').filter(Boolean);
+    return terms.length?terms.join(' + ')+' = '+percent(split.share):'Always beaten → 0%';
+  }
+  function scoreSteps(c){
+    if(c.orders)return c.orders.map((order,i)=>(i?'Faster':'Slower')+' (50%) · '+scoreSteps(order)+' → '+distribution(order.pmf)).join(' / ');
+    if(!c.steps)return c.log.join(' · ')||'No adjustment';
+    return c.steps.map(s=>s.rule+' '+distribution(s.points,true)).join(' · ')||'No adjustment';
+  }
+  function targetMath(host,id,p,t,move){
+    const r=p.result, cases=r.calculations[t], name=i=>p.state.moves[r.slots[i]].name;
+    const total=r.choice[r.slots[move]].targets[t];
+    if(!cases.length){host.appendChild(create('div','Fainted target · 0%'));return;}
+    const multiple=r.targetNames.length>1;
+    const targetScore=s=>r.targetIsAlly[t]&&s<100?-1:s;
+    const split=s=>r.targetTies[t].get(targetScore(s));
+    const contribution=row=>row.probability*(split(row.score)?.share||0);
+    const weights=cases.map(c=>c.weight*c.rows.filter(row=>row.move===move).reduce((sum,row)=>sum+contribution(row),0));
+    host.appendChild(create('div','Each selectable move starts at 100. Add the rule adjustments. Multiply independent roll chances and add paths that reach the same score.'));
+    if(cases.length>1){
+      host.appendChild(create('div','Each case fixes the assumed ability and damage for this comparison. Add its weighted contribution to the others to get '+percent(total)+' before switching.'));
+      if(cases.length<=10)host.appendChild(create('div',weights.map(percent).join(' + ')+' = '+percent(total)));
+    }
+    const body=create('div');
+    function showCase(i){
+      selectedScenario.set(id,i);
+      const c=cases[i];
+      body.replaceChildren();
+      if(c.factors.length)body.appendChild(create('div','Case weight · '+c.factors.map(([label,v])=>label+' '+percent(v)).join(' × ')+' = '+percent(c.weight)));
+      if(c.ability)body.appendChild(create('div','Target ability used · '+c.ability));
+      mathTable(body,['Move','AI damage input','Rule adjustments','Final score (chance)'],c.computed.map((x,j)=>{
+        const disabled=x.pmf.has(-10000);
+        return [name(j),r.targetIsAlly[t]||disabled?'—':c.damage[j]??'—',scoreSteps(x),disabled?'Unavailable':distribution(x.pmf)];
+      }));
+      const logs=c.computed.flatMap((x,j)=>x.log.map(line=>name(j)+' · '+line));
+      if(c.computed.some(x=>x.steps?.length>1)){
+        mathSection(body,id+'/rolls','Show how the score rolls combine',false,b=>{
+          c.computed.forEach((x,j)=>{
+            if(!x.steps?.length)return;
+            b.appendChild(create('strong',name(j)+' · start at 100'));
+            let scores=new Map([[100,1]]);
+            mathTable(b,['Rule','Points (chance)','Running score (chance)'],x.steps.map(step=>{
+              scores=engine.convolve(scores,step.points);
+              return [step.rule,distribution(step.points,true),distribution(scores)];
+            }));
+          });
+        });
+      }
+      if(logs.length)mathSection(body,id+'/rules','Rules triggered in this case',false,b=>logs.forEach(line=>b.appendChild(create('div',line))));
+      if(c.computed[move].pmf.has(-10000)){body.appendChild(create('div','Unavailable moves contribute 0%.'));return;}
+      const rows=c.rows.filter(row=>row.move===move);
+      body.appendChild(create('strong',name(move)+' against '+shortName(r.targetNames[t])));
+      body.appendChild(create('div','For each score, count the cases where every rival scores lower or ties. Split a tie equally among all winners. A higher rival score contributes zero.'));
+      if(multiple){
+        body.appendChild(create('div','The winning score then competes against the best score on each other target. Tied targets split equally.'));
+        if(r.targetIsAlly[t])body.appendChild(create('div','A teammate score below 100 becomes −1 for this comparison.'));
+        for(let j=0;j<r.perTarget.length;j++){
+          if(j===t||!r.perTarget[j].length)continue;
+          const scores=new Map();
+          for(const o of r.perTarget[j])scores.set(o.score,(scores.get(o.score)||0)+o.probability);
+          body.appendChild(create('div',shortName(r.targetNames[j])+' best score · '+distribution(scores),'pkai-help'));
+        }
+      }
+      const headings=['Score','Chance of score','Win move comparison'];
+      if(multiple)headings.push('Win target comparison');
+      headings.push('Contribution');
+      mathTable(body,headings,rows.map(row=>{
+        const cells=[row.score,percent(row.roll),splitText(row)];
+        if(multiple)cells.push(row.probability?splitText(split(row.score)):'—');
+        const factors=[row.roll,row.share];
+        if(multiple&&row.probability)factors.push(split(row.score).share);
+        cells.push(factors.map(percent).join(' × ')+' = '+percent(contribution(row)));
+        return cells;
+      }));
+      if(rows.some(row=>row.comparisons.length||multiple)){
+        mathSection(body,id+'/ties','Show the individual tie calculations',false,b=>{
+          for(const row of rows){
+            b.appendChild(create('strong','Score '+row.score+' · move comparison'));
+            splitWork(b,row,name);
+            if(multiple&&row.probability){
+              b.appendChild(create('strong','Score '+targetScore(row.score)+' · target comparison'));
+              splitWork(b,split(row.score),j=>shortName(r.targetNames[j]));
+            }
+          }
+        });
+      }
+      const sum=rows.reduce((n,row)=>n+contribution(row),0);
+      body.appendChild(create('div','Add the score contributions · '+rows.map(row=>percent(contribution(row))).join(' + ')+' = '+percent(sum)));
+      if(cases.length>1)body.appendChild(create('strong','Case weight × result · '+percent(c.weight)+' × '+percent(sum)+' = '+percent(weights[i])));
+    }
+    const index=Math.min(selectedScenario.get(id)||0,cases.length-1);
+    if(cases.length>1){
+      const select=create('select');
+      select.setAttribute('aria-label','Ability and damage case for '+name(move)+' against '+r.targetNames[t]);
+      cases.forEach((c,i)=>select.appendChild(create('option','Case '+(i+1)+' · '+(c.ability||'')+' · damage '+c.damage.map(d=>d??'—').join('/')+' · weight '+percent(c.weight)+' → '+percent(weights[i]))));
+      select.selectedIndex=index;
+      select.addEventListener('change',()=>showCase(select.selectedIndex));
+      host.appendChild(select);
+    }
+    host.appendChild(body);
+    showCase(index);
+  }
+  function switchMath(host,s){
+    if(!s.known){
+      host.appendChild(create('div','Switch chance unknown. '+(s.missing||[]).join(' ')));
+      return;
+    }
+    if(s.reservations){
+      host.appendChild(create('div','The left enemy chooses first. Remove its reserved slot, then weight each right-side result by the chance of that reservation.'));
+      for(const branch of s.reservations){
+        const b=branch.switching;
+        host.appendChild(create('strong',(branch.reserved?'Left reserves '+shortName(branch.reserved):'Left stays')+' · '+percent(branch.weight)));
+        switchMath(host,b);
+        for(const x of [...b.choices,{name:'Stay',probability:b.stayProbability}]){
+          host.appendChild(create('div',shortName(x.name)+' · '+percent(branch.weight)+' × '+percent(x.probability)+' = '+percent(branch.weight*x.probability)));
+        }
+      }
+    }else{
+      host.appendChild(create('div',s.reason));
+      if(s.checks.length){
+        host.appendChild(create('div','Checks run in order. Multiply the chance of reaching each check by its success chance. Only rows with a destination count toward the switch total.'));
+        mathTable(host,['Check','Destination','Reach × success'],s.checks.map(x=>[x.reason,x.destination?shortName(x.destination):'—',
+          percent(x.mass)+' × '+percent(x.chance)+' = '+percent(x.mass*x.chance)]));
+      }
+    }
+    for(const x of s.choices)host.appendChild(create('div','Total for '+shortName(x.name)+' · '+percent(x.probability)));
+    const sum=s.choices.map(x=>percent(x.probability)).join(' + ')||'0%';
+    host.appendChild(create('strong','Switch · '+sum+' = '+percent(s.switchProbability)+'   |   Stay · 100% − '+percent(s.switchProbability)+' = '+percent(s.stayProbability)));
+  }
+  function actorMath(host,p){
+    const s=p.switching,r=p.result,scale=s?.known?s.stayProbability:1;
+    if(s)mathSection(host,p.role+'/switch',s.known?'Switch '+displayed(s.switchProbability)+' · Stay '+displayed(scale):'Switch chance unknown',false,b=>switchMath(b,s));
+    if(!r){
+      host.appendChild(create('div',p.errors?.join(' ')||'No move prediction for this slot.'));
+      return;
+    }
+    host.appendChild(create('div',s?.known?'Multiply each move total by the chance of staying. U-turn counts as a move.':'Move odds assume the Pokémon stays in. The switch chance is unresolved.'));
+    r.choice.forEach((choice,i)=>{
+      const move=r.slots.indexOf(i);
+      if(move<0)return;
+      const id=p.role+'/'+i, name=p.state.moves[i].name;
+      mathSection(host,id,name+' · '+displayed(choice.total*scale),false,box=>{
+        if(choice.targets.length>1)box.appendChild(create('div','Add scoring targets · '+choice.targets.map(percent).join(' + ')+' = '+percent(choice.total)));
+        box.appendChild(create('strong',s?.known?'Move × stay · '+percent(choice.total)+' × '+percent(scale)+' = '+percent(choice.total*scale):'Given a move · '+percent(choice.total)));
+        choice.targets.forEach((v,t)=>{
+          const label=shortName(r.targetNames[t])+(r.targetIsAlly[t]?' (teammate)':'')+' · '+percent(v)+(s?.known?' × '+percent(scale)+' = '+percent(v*scale):'');
+          mathSection(box,id+'/'+t,label,choice.targets.length===1,b=>targetMath(b,id+'/'+t,p,t,move));
+        });
+      });
+    });
+    const moves=r.choice.reduce((sum,x)=>sum+x.total*scale,0);
+    host.appendChild(create('div','All moves '+percent(moves)+(s?.known?' + switches '+percent(s.switchProbability):' given a move')+' = '+percent(moves+(s?.switchProbability||0))));
+    const notes=[...new Set([...(p.assumptions||[]),...(p.notes||[]),...r.omissions])];
+    if(notes.length)mathSection(host,p.role+'/notes','Assumptions and approximations',false,b=>notes.forEach(n=>b.appendChild(create('div',n))));
+  }
+  function renderMath(actors){
+    const box=mathSection(panel,'math','How the AI percentages are calculated',false,box=>{
+      box.appendChild(create('div','Expand a move to follow its selection odds. These estimates use the current battle inputs. Displayed values are rounded after calculation.','pkai-help'));
+      for(const p of actors){
+        if(p.role==='single')actorMath(box,p);
+        else mathSection(box,p.role,actorLabel(p.role)+' · '+shortName(p.record?.mon.name||'Empty'),false,b=>actorMath(b,p));
+      }
+    });
+    box.classList.add('pkai-math');
+  }
+
   function renderPanel(snapshot,applicable,missing,blockers,result,notes){
     panel.replaceChildren();
-    const header=create('div',null,'pkai-header');header.appendChild(create('span','AI prediction v1.22 · '+shortName(snapshot.state.name||selectedSet('#p2'))));
+    const header=create('div',null,'pkai-header');header.appendChild(create('span','AI prediction v1.24 · '+shortName(snapshot.state.name||selectedSet('#p2'))));
     if(snapshot.flagsSource!=='native')header.appendChild(create('span','Assumed flags'));
     panel.appendChild(header);
 
@@ -3950,6 +4215,9 @@
     }
     panel.appendChild(create('div','~ conditional estimate. All 11 flags are available; unresolved or unsupported rules appear in diagnostics.','pkai-approx'));
     if(latest?.assumptions?.length){const d=create('details');d.appendChild(create('summary','Assumptions used ('+latest.assumptions.length+')'));for(const a of latest.assumptions)d.appendChild(create('div',a,'pkai-help'));panel.appendChild(d);}
+    const actors=snapshot.state.format==='Doubles'?latest.predictions:
+      [{role:'single',state:scored,result,errors:blockers,assumptions:latest.assumptions,notes}];
+    renderMath(actors);
   }
   function paintInline(snapshot,result,blockers,notes){
     for(let i=0;i<4;i++){
@@ -4110,7 +4378,7 @@
   let jqDocument=null;
   try{jqDocument=globalThis.jQuery?.(doc);jqDocument?.on('change.pkaiAutoSlots select2-selected.pkaiAutoSlots','.set-selector',onEditorEvent);}catch{}
 
-  globalThis.PKAIInline={version:'1.22.0',
+  globalThis.PKAIInline={version:'1.24.0',
     dispose:()=>{observer.disconnect();if(scheduleTimer!==null)clearTimeout(scheduleTimer);doc.removeEventListener('input',onEditorEvent,true);doc.removeEventListener('change',onEditorEvent,true);doc.removeEventListener('click',onPokemonClick,true);jqDocument?.off('.pkaiAutoSlots');clearSpriteFeedback();boardDock.remove();panel.remove();css.remove();},
     battlefield:()=>Object.fromEntries(Object.entries(board()).map(([k,r])=>[k,r?{setId:r.setId,trainerId:r.meta?.tr_id,hp:r.mon.hp}:null])),
     refresh:refreshView,snapshot:()=>latest?.snapshot?.state,
